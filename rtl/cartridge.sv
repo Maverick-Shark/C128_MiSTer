@@ -930,7 +930,12 @@ assign data_out = (ezdq_oe & (romH|romL)) ? ezdq_out : mem_in;
 wire cs_ioe = IOE && (mem_write ? IOE_wr_ena : IOE_ena);
 wire cs_iof = IOF && (mem_write ? IOF_wr_ena : IOF_ena);
 
+`ifdef MISTER_CHAMELEON96
+// EasyFlash owns the slot only for its one-cycle flash transaction.
+assign mem_ce_out = ezmem_oe ? ezrom_ce : mem_ce | (cs_ioe & stb_ioe) | (cs_iof & stb_iof);
+`else
 assign mem_ce_out = mem_ce | (cs_ioe & stb_ioe) | (cs_iof & stb_iof);
+`endif
 
 //RAM banks are mapped to 0x040000 (64K max)
 //CRT/EFR banks are mapped to 0x200000 (2MB max)

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+base=template/sys/psram
+# The project generates build_id.v at the start of the Quartus flow.
+# A clean checkout must also be able to run the host test before synthesis.
+printf '`define BUILD_DATE "000000"\n' > "$work/build_id.v"
+iverilog -g2012 -DMISTER_CHAMELEON96 -s tb_memory -Ptb_memory.RETRY="${RETRY:-0}" \
+    -Ptb_memory.FULL="${FULL:-0}" -o "$work/memory" sim/ch96/tb_memory.sv rtl/ch96/*.sv \
+    rtl/iec_drive/iec_ddram.sv "$base"/{psram,psram_cal3,psram_dps}.sv "$base/sim/aps6404l_model.sv"
+vvp "$work/memory"
+iverilog -g2012 -s tb_tape -o "$work/tape" sim/ch96/tb_tape.sv rtl/ch96/ch96_tape.sv
+vvp "$work/tape"
+# Icarus cannot elaborate the upstream DigiMax array assignment or user
+# port procedural wire assignments. Omit only those unrelated handlers.
+sed -e '/^\/\/DigiMax/,/^end$/c\reg [8:0] dac_l, dac_r;' \
+    -e '/^\/\/------------- USER PORT/,/^end$/d' c128.sv > "$work/emu.sv"
+iverilog -g2012 -i -I"$work" -DMISTER_CHAMELEON96 -s tb_host -o "$work/host" \
+    sim/ch96/tb_host.sv "$work/emu.sv" rtl/ch96/ch96_tape.sv
+vvp "$work/host"

@@ -26,7 +26,11 @@
 
 module emu
 (
+`ifdef MISTER_CHAMELEON96
+   `include "template/sys/emu_ports.vh"
+`else
 	`include "sys/emu_ports.vh"
+`endif
 );
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
@@ -188,13 +192,32 @@ wire clk_sys;
 wire clk64;
 wire clk48;
 
+`ifdef MISTER_CHAMELEON96
+// Keep the template and all video PLLs independent of the memory handshake.
+// A falling-edge clock-enable register avoids fabric clock glitches.
+wire clk_raw, core_enable, memory_ready;
+altclkctrl #(.clock_type("Global Clock"), .ena_register_mode("falling edge"),
+             .intended_device_family("Cyclone V")) sys_gate (
+   .inclk({3'b000, clk_raw}), .clkselect(2'b00), .ena(core_enable), .outclk(clk_sys)
+);
+assign SDRAM_DQ = 'Z;
+assign {SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE} = '0;
+assign {SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = '1;
+`else
+wire memory_ready = 1'b1;
+`endif
+
 pll pll
 (
    .rst(1'b0),
    .refclk(CLK_50M),
    .outclk_0(clk48),
    .outclk_1(clk64),
+`ifdef MISTER_CHAMELEON96
+   .outclk_2(clk_raw),
+`else
    .outclk_2(clk_sys),
+`endif
    .reconfig_to_pll(reconfig_to_pll),
    .reconfig_from_pll(reconfig_from_pll),
    .locked(pll_sys_locked)
@@ -227,7 +250,11 @@ wire clk_vdc;
 pll_vdc pll_vdc
 (
    .rst(1'b0),
+`ifdef MISTER_CHAMELEON96
+   .refclk(CLK_50M),
+`else
    .refclk(CLK3_50M),
+`endif
    .outclk_0(clk_vdc),
    .locked(pll_vdc_locked)
 );
@@ -278,7 +305,7 @@ always @(posedge clk_sys) begin
 
    reset_n <= ~|reset_counter;
 
-   if (RESET | status[0] | status[17] | status[123] | buttons[1] | !pll_locked | !rom_loaded) begin
+   if (RESET | status[0] | status[17] | status[123] | buttons[1] | !pll_locked | !memory_ready | !rom_loaded) begin
       if(RESET) do_erase <= 1;
       reset_counter <= 100000;
    end
@@ -317,10 +344,15 @@ wire         forced_scandoubler;
 
 wire         ioctl_wr;
 wire         ioctl_rd;
-wire  [24:0] ioctl_addr;
 wire   [7:0] ioctl_data;
-wire   [7:0] ioctl_din;
+reg    [7:0] ioctl_din;
+`ifdef MISTER_CHAMELEON96
+wire  [26:0] ioctl_addr;
+wire  [15:0] ioctl_index;
+`else
+wire  [24:0] ioctl_addr;
 wire   [9:0] ioctl_index;
+`endif
 wire         ioctl_download;
 wire         ioctl_upload;
 wire  [31:0] ioctl_file_ext;
@@ -433,7 +465,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
    .ioctl_upload(ioctl_upload),
    .ioctl_din(ioctl_din),
    .ioctl_rd(ioctl_rd),
-   .ioctl_wait(ioctl_req_wr|ioctl_req_rd|reset_wait|prg_reset),
+   .ioctl_wait(!memory_ready|ioctl_req_wr|ioctl_req_rd|reset_wait|prg_reset|io_pending),
 
    .info_req(info_req),
    .info(info)
@@ -707,8 +739,26 @@ reg        erasing;
 reg        inj_meminit = 0;
 
 wire       io_cycle;
-reg        io_cycle_ce;
+reg        ioctl_ignore = 0;
+reg        io_cycleD = 0;
+reg        io_cycle_ce = 0;
 reg        io_cycle_we;
+`ifdef MISTER_CHAMELEON96
+// The template starts an upload without pulsing ioctl_rd for byte zero.
+reg        uploading = 0;
+always @(posedge clk_sys) uploading <= ioctl_upload;
+wire       io_read = ioctl_rd || (ioctl_upload && !uploading);
+wire       allow_erase = 1'b1;
+wire       io_pending = (io_cycle_ce && io_cycle_we) || erasing || inj_meminit ||
+                        io_read || ioctl_wr;
+// Only consume the queued transfer on the first clock of a free slot.
+wire       io_issue = io_cycle && !io_cycleD && !cart_mem_req;
+`else
+wire       io_read = ioctl_rd;
+wire       allow_erase = 1'b0;
+wire       io_issue = io_cycle;
+wire       io_pending = 1'b0;
+`endif
 reg [24:0] io_cycle_addr;
 reg  [7:0] io_cycle_data;
 
@@ -753,7 +803,6 @@ always @(posedge clk_sys) begin
    reg  [4:0] erase_to;
    reg        old_download;
    reg        erase_cram;
-   reg        io_cycleD;
    reg        old_meminit;
    reg [15:0] inj_end;
    reg  [7:0] inj_meminit_data;
@@ -763,12 +812,17 @@ always @(posedge clk_sys) begin
    reg  [3:0] cart_hdr_cnt;
    reg  [7:0] cart_id_hi;
    reg        prg_reseting;
-   reg        ioctl_ignore;
 
    old_download <= ioctl_download;
    io_cycleD <= io_cycle;
    cart_hdr_wr <= 0;
 
+`ifdef MISTER_CHAMELEON96
+   if (~io_cycle && io_cycleD && !io_cycle_ce) begin
+      // Drive and tape have a separate, non-blocking read port.
+      io_cycle_ce <= ioctl_req_rd || (ioctl_req_wr && (!load_rom || !ioctl_ignore || erasing));
+      io_cycle_we <= 0;
+`else
    if (~io_cycle & io_cycleD) begin
       io_cycle_ce <= 1;
       io_cycle_we <= 0;
@@ -777,11 +831,12 @@ always @(posedge clk_sys) begin
 
       if (tap_io_cycle)
          io_cycle_addr <= tap_play_addr + TAP_ADDR;
+`endif
 
       if (ioctl_req_wr) begin
          ioctl_req_wr <= 0;
          ioctl_load_addr <= ioctl_load_addr + 1'b1;
-         if (!load_rom || !ioctl_ignore) begin
+         if (!load_rom || !ioctl_ignore || (erasing && allow_erase)) begin
             io_cycle_we <= 1;
             io_cycle_addr <= ioctl_load_addr;
             if (erasing) io_cycle_data <= {8{ioctl_load_addr[6]}};
@@ -796,14 +851,14 @@ always @(posedge clk_sys) begin
       end
    end
 
-   if (io_cycle) {io_cycle_ce, io_cycle_we, ioctl_rd_en} <= 0;
+   if (io_issue) {io_cycle_ce, io_cycle_we, ioctl_rd_en} <= 0;
 
-   if (ioctl_rd) begin
+   if (io_read) begin
       if(ioctl_addr == 0) ioctl_load_addr <= CRT_ADDR;
       ioctl_req_rd <= 1;
    end
 
-   rd_cyc <= {rd_cyc[1:0], io_cycle & io_cycle_ce & ioctl_rd_en};
+   rd_cyc <= {rd_cyc[1:0], io_issue & io_cycle_ce & ioctl_rd_en};
    if(rd_cyc[2]) begin
       ioctl_din <= sdram_data;
       ioctl_req_rd <= 0;
@@ -929,8 +984,14 @@ always @(posedge clk_sys) begin
             end
          end
          else begin
+`ifdef MISTER_CHAMELEON96
+            // PRGs wrap in the 16-bit guest address space.
+            ioctl_load_addr <= {9'd0, inj_end};
+            if (ioctl_addr < 27'h10002) ioctl_req_wr <= 1;
+`else
             if (ioctl_addr == 2) ioctl_load_addr <= inj_end;
             ioctl_req_wr <= 1;
+`endif
             inj_end <= inj_end + 1'b1;
          end
       end
@@ -962,22 +1023,44 @@ always @(posedge clk_sys) begin
                if (cart_hdr_cnt == 15) cart_hdr_wr   <= 1;
             end
             else begin
+`ifdef MISTER_CHAMELEON96
+               cart_blk_len <= cart_blk_len - 1'b1;
+               if (ioctl_load_addr[24:21] == CRT_ADDR[24:21]) begin
+                  cart_ext_rom[ioctl_load_addr[14]] <= 1;
+                  ioctl_req_wr <= 1;
+               end
+`else
                cart_ext_rom[ioctl_load_addr[14]] <= 1;
                cart_blk_len <= cart_blk_len - 1'b1;
                ioctl_req_wr <= 1;
+`endif
             end
          end
       end
 
       if (load_tap) begin
+`ifdef MISTER_CHAMELEON96
+         if (tap_accept) begin
+            ioctl_load_addr <= TAP_ADDR + ioctl_addr[22:0];
+            ioctl_req_wr <= 1;
+         end
+`else
          if (ioctl_addr == 0)  ioctl_load_addr <= TAP_ADDR;
          if (ioctl_addr == 12) tap_version <= ioctl_data[1:0];
          ioctl_req_wr <= 1;
+`endif
       end
 
       if (load_reu) begin
+`ifdef MISTER_CHAMELEON96
+         if (ioctl_addr < 27'h1000000) begin
+            ioctl_load_addr <= REU_ADDR + ioctl_addr[23:0];
+            ioctl_req_wr <= 1;
+         end
+`else
          if (ioctl_addr == 0) ioctl_load_addr <= REU_ADDR;
          ioctl_req_wr <= 1;
+`endif
       end
    end
 
@@ -1100,7 +1183,11 @@ always @(posedge clk_sys) begin
    if (erasing && !ioctl_req_wr) begin
       erase_to <= erase_to + 1'b1;
       if (&erase_to) begin
+`ifdef MISTER_CHAMELEON96
+         if (ioctl_load_addr < (erase_cram ? 'h50000 : 'h40000))
+`else
          if (ioctl_load_addr < (erase_cram ? 'h4FFFF : 'h3FFFF))
+`endif
             ioctl_req_wr <= 1;
          else begin
             erasing <= 0;
@@ -1193,9 +1280,60 @@ always @(posedge clk_sys) begin
    end
 end
 
+wire [7:0] sdram_data;
+`ifdef MISTER_CHAMELEON96
+wire clk_ram, clk_cap, ps_locked, calibrated;
+wire phase_en, updn, phase_done;
+wire [4:0] cntsel;
+wire [22:0] ps_addr;
+wire [7:0] ps_din, ps_q1, ps_q2;
+wire [1:0] ps_we, ps_rd, ps_ready;
+wire [7:0] stream_data;
+wire tap_accept, tap_req, tap_valid;
+wire [22:0] tap_read_addr;
+wire [28:0] reu_ddr_addr;
+wire [63:0] reu_ddr_din;
+wire [7:0] reu_ddr_be;
+wire reu_ddr_we, reu_ddr_rd, reu_ddr_busy, reu_ddr_ready;
+
+ch96_psram_pll pll_psram (
+   .refclk(CLK_50M), .clk(clk_ram), .clk_cap(clk_cap), .locked(ps_locked),
+   .phase_en(phase_en), .cntsel(cntsel), .updn(updn), .phase_done(phase_done)
+);
+assign PSRAM_SCLK = clk_ram;
+assign PSRAM2_SCLK = clk_ram;
+ch96_psram phy (
+   .clk(clk_ram), .scanclk(CLK_50M), .clk_cap(clk_cap), .pll_locked(ps_locked),
+   .phase_en(phase_en), .cntsel(cntsel), .updn(updn), .phase_done(phase_done),
+   .calibrated(calibrated), .addr(ps_addr), .din(ps_din), .rd(ps_rd), .we(ps_we),
+   .ready(ps_ready), .q1(ps_q1), .q2(ps_q2),
+   .PSRAM_CE_N(PSRAM_CE_N), .PSRAM_SIO_IN(PSRAM_SIO_IN),
+   .PSRAM_SIO_OUT(PSRAM_SIO_OUT), .PSRAM_SIO_OE(PSRAM_SIO_OE),
+   .PSRAM2_CE_N(PSRAM2_CE_N), .PSRAM2_SIO_IN(PSRAM2_SIO_IN),
+   .PSRAM2_SIO_OUT(PSRAM2_SIO_OUT), .PSRAM2_SIO_OE(PSRAM2_SIO_OE)
+);
+
+ch96_memory memory (
+   .clk_sys(clk_sys), .clk64(clk64), .clk_ram(clk_ram), .clk_video(clk_single),
+   .calibrated(calibrated), .core_enable(core_enable), .memory_ready(memory_ready),
+   .drv_req(drive_rom_req && drv_loaded && !drv_loading), .drv_addr(drive_rom_addr),
+   .drv_valid(drive_rom_wr), .stream_data(stream_data),
+   .tap_req(tap_req), .tap_addr(tap_read_addr), .tap_valid(tap_valid),
+   .ps_addr(ps_addr), .ps_din(ps_din), .ps_rd(ps_rd), .ps_we(ps_we),
+   .ps_ready(ps_ready), .ps_dout1(ps_q1), .ps_dout2(ps_q2),
+   .ddr_addr(reu_ddr_addr), .ddr_be(reu_ddr_be), .ddr_din(reu_ddr_din),
+   .ddr_rd(reu_ddr_rd), .ddr_we(reu_ddr_we), .ddr_busy(reu_ddr_busy),
+   .ddr_ready(reu_ddr_ready), .ddr_dout(DDRAM_DOUT),
+   .addr( io_cycle ? (cart_mem_req ? cart_addr   : io_cycle_addr ) : ext_cycle ? reu_ram_addr : cart_addr     ),
+   .ce  ( io_cycle ? (cart_mem_req ? cart_ce     : io_issue && io_cycle_ce ) : ext_cycle ? reu_ram_ce   : cart_ce       ),
+   .we  ( io_cycle ? (cart_mem_req ? cart_we     : io_cycle_we   ) : ext_cycle ? reu_ram_we   : cart_we       ),
+   .din ( io_cycle ? (cart_mem_req ? cart_wrdata : io_cycle_data ) : ext_cycle ? reu_ram_dout : c128_data_out ),
+   .dout( sdram_data )
+);
+
+`else
 assign SDRAM_CKE  = 1;
 
-wire [7:0] sdram_data;
 sdram sdram
 (
    .sd_addr(SDRAM_A),
@@ -1217,6 +1355,8 @@ sdram sdram
    .din ( io_cycle ? (cart_mem_req ? cart_wrdata : io_cycle_data ) : ext_cycle ? reu_ram_dout : c128_data_out ),
    .dout( sdram_data )
 );
+
+`endif
 
 wire  [7:0] c128_data_out;
 wire  [7:0] c128_data_in;
@@ -1271,7 +1411,13 @@ fpga64_sid_iec #(
    .clk_vdc(clk_vdc),
 
    .reset_n(reset_n),
+`ifdef MISTER_CHAMELEON96
+   // The paused CPU has no I/O slots. Let pending transfers complete.
+   .pause(freeze && !(ioctl_download || ioctl_upload || io_pending ||
+                      ioctl_req_wr || ioctl_req_rd || reset_wait || !reset_n)),
+`else
    .pause(freeze),
+`endif
    .pause_out(c64_pause),
 
    .turbo_mode(disk_access ? 3'b000 : {status[104], status[49:48]}),
@@ -1480,7 +1626,11 @@ endfunction
 
 wire        drive_rom_req;
 wire [18:0] drive_rom_addr;
+`ifdef MISTER_CHAMELEON96
+wire        drive_rom_wr;
+`else
 reg         drive_rom_wr;
+`endif
 
 wire [7:0] drive_track[2];
 wire [1:0] drive_we;
@@ -1552,10 +1702,15 @@ iec_drive iec_drive
    .rom_loading(drv_loading),
    .rom_req(drive_rom_req),
    .rom_addr(drive_rom_addr),
+`ifdef MISTER_CHAMELEON96
+   .rom_data(stream_data),
+`else
    .rom_data(sdram_data),
+`endif
    .rom_wr(drive_rom_wr)
 );
 
+`ifndef MISTER_CHAMELEON96
 always @(posedge clk_sys) begin
    reg io_cycleD;
    reg [1:0] drive_rom_cycle;
@@ -1573,6 +1728,7 @@ always @(posedge clk_sys) begin
    end
 end
 
+`endif
 reg drive_ce;
 always @(posedge clk_sys) begin
    int sum = 0;
@@ -1683,20 +1839,36 @@ wire [7:0] video_ddr_burst, video_ddr_be;
 wire [28:0] video_ddr_addr;
 wire [63:0] video_ddr_data;
 
+`ifdef MISTER_CHAMELEON96
+iec_ddram_arbiter #(.DRIVES(3)) ddram_arbiter (
+`else
 iec_ddram_arbiter ddram_arbiter (
+`endif
    .clk(clk_single),
    .video_rd(video_ddr_rd), .video_we(video_ddr_we),
    .video_addr(video_ddr_addr), .video_burst(video_ddr_burst), .video_be(video_ddr_be),
    .video_data(video_ddr_data), .video_busy(video_ddr_busy), .video_ready(video_ddr_ready),
+`ifdef MISTER_CHAMELEON96
+   .drive_rd({reu_ddr_rd,drive_ddr_rd}), .drive_we({reu_ddr_we,drive_ddr_we}),
+   .drive_addr({reu_ddr_addr,drive_ddr_addr}), .drive_be({reu_ddr_be,16'hffff}),
+   .drive_burst({8'd1,drive_ddr_burst}), .drive_data({reu_ddr_din,drive_ddr_wdata}),
+   .drive_busy({reu_ddr_busy,drive_ddr_busy}), .drive_ready({reu_ddr_ready,drive_ddr_ready}),
+`else
    .drive_rd(drive_ddr_rd), .drive_we(drive_ddr_we), .drive_addr(drive_ddr_addr),
    .drive_burst(drive_ddr_burst), .drive_data(drive_ddr_wdata),
    .drive_busy(drive_ddr_busy), .drive_ready(drive_ddr_ready),
+`endif
    .ddr_busy(DDRAM_BUSY), .ddr_ready(DDRAM_DOUT_READY),
    .ddr_rd(DDRAM_RD), .ddr_we(DDRAM_WE),
    .ddr_addr(DDRAM_ADDR), .ddr_burst(DDRAM_BURSTCNT), .ddr_be(DDRAM_BE), .ddr_data(DDRAM_DIN)
 );
 
+`ifdef MISTER_CHAMELEON96
+// Private 512 KiB VDC framebuffer, byte base 0x1A800000.
+video_side_by_side #(.DDR_BASE_ADDR(29'h03500000)) dual_video (
+`else
 video_side_by_side dual_video (
+`endif
    .reset(RESET | !pll_locked),
    .clk_vic(clk_sys), .clk_video(clk_single), .clk_vdc(clk_vdc),
    .vic_hs(vicHsync), .vic_vs(vicVsync), .vic_rgb({vicR, vicG, vicB}),
@@ -2006,6 +2178,21 @@ assign AUDIO_MIX = status[19:18];
 //------------- TAP -------------------
 
 wire       tap_download = ioctl_download & load_tap;
+`ifdef MISTER_CHAMELEON96
+wire tap_reset, tap_loaded, tap_wrfull, tape_play, tap_start, tap_fifo_we;
+wire [7:0] tap_fifo_data;
+wire [1:0] tap_version;
+wire tap_play_btn = status[7] | tape_play;
+ch96_tape tape (
+   .clk(clk_sys), .reset(!reset_n), .download(tap_download), .wr(ioctl_wr),
+   .offset(ioctl_addr), .data(ioctl_data), .accept(tap_accept),
+   .full(tap_wrfull), .eject(status[23]), .finished(cass_finish),
+   .motor_off(cass_run), .autoplay(!status[39]), .version(tap_version),
+   .req(tap_req), .addr(tap_read_addr), .valid(tap_valid), .q(stream_data),
+   .restart(tap_reset), .loaded(tap_loaded), .start(tap_start),
+   .fifo_data(tap_fifo_data), .fifo_we(tap_fifo_we)
+);
+`else
 wire       tap_reset    = ~reset_n | tap_download | status[23] | !tap_last_addr | cass_finish | (cass_run & ((tap_last_addr - tap_play_addr) < 80));
 wire       tap_loaded   = (tap_play_addr < tap_last_addr);                                    // ^^ auto-unload if motor stopped at the very end ^^
 wire       tap_io_cycle = ~tap_wrfull & tap_loaded;
@@ -2043,6 +2230,7 @@ always @(posedge clk_sys) begin
       end
    end
 end
+`endif
 
 wire cass_write;
 wire cass_motor;
@@ -2058,8 +2246,13 @@ c1530 c1530
    .restart_tape(tap_reset),
    .wav_mode(1'b0),
    .tap_version(tap_version),
+`ifdef MISTER_CHAMELEON96
+   .host_tap_in(tap_fifo_data),
+   .host_tap_wrreq(tap_fifo_we),
+`else
    .host_tap_in(sdram_data),
    .host_tap_wrreq(tap_wrreq[1]),
+`endif
    .tap_fifo_wrfull(tap_wrfull),
    .tap_fifo_error(cass_finish),
    .cass_read(cass_read),

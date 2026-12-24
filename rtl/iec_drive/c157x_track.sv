@@ -66,12 +66,21 @@ module c157x_track #(parameter DRIVE=0, TRACK_BUF_LEN=52*256)
 );
 
 // Main stages each G64/G71 or synthesized D64/D71 in its own 2 MiB.
+`ifdef MISTER_CHAMELEON96
+// Match the Chameleon96 Main app's two 2 MiB GCR preload windows.
+localparam [28:0] IMAGE_BASE = DRIVE == 1 ? 29'h03740000 : 29'h03700000;
+`else
 localparam [28:0] IMAGE_BASE = DRIVE == 1 ? 29'h06040000 : 29'h06000000;
+`endif
 localparam [31:0] IMAGE_SPACE = 32'h00200000;
 // Private 16 KiB slots, one per half-track (including the second side).
 // Drive 8 uses 0x30800000-0x30a9ffff and drive 9 uses 0x30c00000-0x30e9ffff.
 // The staging banks end at 0x30400000 and the compositor ends at 0x30480000.
+`ifdef MISTER_CHAMELEON96
+localparam [28:0] SHADOW_BASE = 29'h03400000 + (29'(DRIVE) << 19);
+`else
 localparam [28:0] SHADOW_BASE = 29'h06100000 + (29'(DRIVE) << 19);
+`endif
 
 typedef enum bit [4:0] {
 	IDLE, SD_READ, SD_READ_REQ, SD_READ_ACK,

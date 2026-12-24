@@ -127,6 +127,9 @@ module iec_ddram_arbiter #(parameter DRIVES=2)
 	input [DRIVES-1:0] drive_rd, drive_we,
 	input [DRIVES-1:0][28:0] drive_addr,
 	input [DRIVES-1:0][7:0] drive_burst,
+`ifdef MISTER_CHAMELEON96
+	input [DRIVES-1:0][7:0] drive_be,
+`endif
 	input [DRIVES-1:0][63:0] drive_data,
 	output [DRIVES-1:0] drive_busy, drive_ready,
 
@@ -172,7 +175,11 @@ assign ddr_rd = state == COMMAND && (owner_video ? video_rd : drive_rd[owner_dri
 assign ddr_we = state == COMMAND && (owner_video ? video_we : drive_we[owner_drive]);
 assign ddr_addr = owner_video ? video_addr : drive_addr[owner_drive];
 assign ddr_burst = owner_video ? video_burst : drive_burst[owner_drive];
+`ifdef MISTER_CHAMELEON96
+assign ddr_be = owner_video ? video_be : drive_be[owner_drive];
+`else
 assign ddr_be = owner_video ? video_be : 8'hff;
+`endif
 assign ddr_data = owner_video ? video_data : drive_data[owner_drive];
 
 always @(posedge clk) begin

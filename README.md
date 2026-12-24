@@ -1,5 +1,7 @@
 # C128 for [MiSTer](https://github.com/MiSTer-devel/Main_MiSTer/wiki)
 
+**Chameleon96**  See the [build instructions and memory map](CH96.md) for the dual APS6404L add-on and 512 MiB DDR3L.
+
 Based on [C64_MiSTer](https://github.com/MiSTer-devel/C64_MiSTer) by sorgelig.
 
 Based on FPGA64 by Peter Wendrich with heavy later modifications by different people.

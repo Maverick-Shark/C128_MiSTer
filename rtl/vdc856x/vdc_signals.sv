@@ -93,7 +93,17 @@ wire displayStart = endCol && col==7;
 wire half1End     = endCol && col==(reg_ht/2)-1;
 wire half2Start   = newCol && col==reg_ht/2;
 wire hSyncStart   = endCol && col==hp;
+`ifdef MISTER_CHAMELEON96
+// Keep the half-line offset at nine bits. The unsized subtraction
+// otherwise infers a 32-bit divider on the 32 MHz VDC sync path.
+// For HT >= 2 the dividend is 0..381. HT=1 always yields column 0.
+// HT=0 is the reset value and has no field-one sync position.
+wire [8:0] fieldOffset = {1'b0, hp} + {2'b0, reg_ht[7:1]} - 9'd1;
+wire [8:0] fieldColumn = fieldOffset % (reg_ht == 0 ? 9'd1 : {1'b0, reg_ht});
+wire vSyncStartF1 = endCol && reg_ht != 0 && {1'b0, col} == fieldColumn;
+`else
 wire vSyncStartF1 = endCol && col==(hp + (reg_ht>>1) - 1) % reg_ht;
+`endif
 wire lineEnd      = endCol && col==reg_ht;
 
 reg  updateBlink;

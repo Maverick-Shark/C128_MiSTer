@@ -20,3 +20,6 @@ sed -e '/^\/\/DigiMax/,/^end$/c\reg [8:0] dac_l, dac_r;' \
 iverilog -g2012 -i -I"$work" -DMISTER_CHAMELEON96 -s tb_host -o "$work/host" \
     sim/ch96/tb_host.sv "$work/emu.sv" rtl/ch96/ch96_tape.sv
 vvp "$work/host"
+iverilog -g2012 -i -DMISTER_CHAMELEON96 -s tb_vdc -o "$work/vdc" \
+    sim/ch96/tb_vdc.sv rtl/vdc856x/vdc_signals.sv
+vvp "$work/vdc"

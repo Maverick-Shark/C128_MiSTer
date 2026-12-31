@@ -62,7 +62,8 @@ entity fpga64_buslogic is
 		cpslk_sense : in std_logic;
 
 		-- From cartridge port
-		io_ultimax  : in std_logic;
+		io_game     : in std_logic;
+		io_exrom    : in std_logic;
 		game        : in std_logic;
 		exrom       : in std_logic;
 		io_rom      : in std_logic;
@@ -146,6 +147,7 @@ architecture rtl of fpga64_buslogic is
 	signal rom4Bank       : unsigned(4 downto 0);
 	signal romCBank       : unsigned(4 downto 0);
 	signal ultimax        : std_logic;
+	signal io_ultimax     : std_logic;
 	signal vicMixChar     : std_logic;
 
 	signal currentAddr    : unsigned(17 downto 0);
@@ -208,6 +210,10 @@ begin
 
 	ultimax <= exrom and (not game);
 
+	-- Forced Ultimax mode only applies to reads at $E000-$FFFF.
+	-- A CPU $Dxxx access stays in $Dxxx or maps to page zero or one.
+	io_ultimax <= io_exrom and (not io_game);
+
 	-- A 6569 RAM-to-character-ROM transition uses the new ROM page
 	-- and the previous mode's low address byte.
 	vicMixChar <= '1' when vicFetchMix = '1' and vicAddr(14) = '0'
@@ -259,7 +265,7 @@ begin
 		cs_romFHLoc <= '0'; -- internal function rom H
 		cs_UMAXromHLoc <= '0'; -- Ultimax flag for the VIC access - LCA
 
-		if cpuHasBus = '1' or c128dma = '1' then
+		if cpuHasBus = '1' then
 			-- CPU or C128 DMA
 			if c128dma = '0' then
 				currentAddr <= cpuBank & tAddr;
